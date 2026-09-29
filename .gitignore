@@ -1,0 +1,14 @@
+.tools/
+**/bin/
+**/obj/
+dist/
+artifacts/
+*.user
+*.suo
+.vs/
+*.lnk
+.env
+.env.*
+!.env.example
+*.pfx
+*.p12

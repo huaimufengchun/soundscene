@@ -1,0 +1,18 @@
+{
+  "Passed": 13,
+  "Tests": [
+    "game selects all output roles and mutes speaker without changing mic",
+    "work restores speaker output",
+    "missing output makes no changes",
+    "missing selected microphone makes no changes",
+    "partial default switch rolls back all roles and mutes",
+    "recording mutes speaker, waits through pauses, restores original level",
+    "originally muted speaker stays muted",
+    "game recording never mutes headset",
+    "disabling auto quiet restores immediately",
+    "manual unmute wins for the current recording",
+    "crash recovery restores an owned mute",
+    "external unmute is respected and clears quiet status",
+    "changing output releases the work mute"
+  ]
+}
