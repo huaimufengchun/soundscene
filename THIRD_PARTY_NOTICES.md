@@ -4,7 +4,11 @@ SoundScene's original code, documentation, and artwork are released under the [U
 
 声景原创代码、文档与美术资源采用 [Unlicense](LICENSE)。第三方软件保留各自的许可，不能因声景开放源码而免除其许可要求。
 
-## NAudio
+## 原生便携版
+
+原生版使用 Rust 标准库、Windows 接口绑定和配置读写组件。各组件的版本及许可原文见[原生版第三方许可](native/THIRD_PARTY_NOTICES.txt)。便携包内也附有 Rust 标准库的版权说明。
+
+## NAudio（旧版）
 
 - Components: `NAudio.Wasapi` and `NAudio.Core`, version 2.2.1.
 - Project: <https://github.com/naudio/NAudio>.
