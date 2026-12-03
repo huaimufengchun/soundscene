@@ -18,6 +18,11 @@ use windows_sys::Win32::{
 };
 
 const CLASS: &str = "SoundScene.Native.Host";
+const QUERY_SPEAKER_CLICKS: u32 = WM_APP + 7;
+#[cfg(test)]
+mod activation_tests;
+#[cfg(test)]
+mod startup_tests;
 pub(crate) const TBM_GETPOS: u32 = WM_USER;
 #[derive(Clone, Copy)]
 enum Event {
@@ -28,7 +33,7 @@ enum Event {
     Reposition(usize),
     Click(u32),
     Settings(u32),
-    Dismiss(usize),
+    Dismiss(usize, Option<POINT>),
     Volume(u8),
     CommitVolume,
     Menu,
@@ -39,6 +44,7 @@ enum Event {
 thread_local! {
     static QUEUE:RefCell<VecDeque<Event>>=const{RefCell::new(VecDeque::new())};
     static EXPLORER:Cell<u32>=const{Cell::new(0)};
+    static SPEAKER_CLICKS:Cell<u32>=const{Cell::new(0)};
 }
 fn enqueue(e: Event) {
     QUEUE.with_borrow_mut(|q| q.push_back(e));
@@ -47,7 +53,11 @@ unsafe extern "system" fn host_proc(hwnd: HWND, msg: u32, w: WPARAM, l: LPARAM) 
     match msg {
         worker::UPDATED => enqueue(Event::Update),
         worker::FINISHED => enqueue(Event::Finished),
-        desktop::TOGGLE => enqueue(Event::Toggle),
+        desktop::TOGGLE => {
+            SPEAKER_CLICKS.set(SPEAKER_CLICKS.get().wrapping_add(1));
+            enqueue(Event::Toggle);
+        }
+        QUERY_SPEAKER_CLICKS => return SPEAKER_CLICKS.get() as isize,
         desktop::BRIDGE_UPDATED => enqueue(Event::Bridge),
         WM_HOTKEY => match w {
             1 => enqueue(Event::Click(1001)),
@@ -106,8 +116,18 @@ unsafe extern "system" fn panel_proc(hwnd: HWND, msg: u32, w: WPARAM, l: LPARAM)
             1
         }
         WM_ACTIVATE if w as u16 == WA_INACTIVE as u16 => {
-            enqueue(Event::Dismiss(hwnd as usize));
+            enqueue(Event::Dismiss(hwnd as usize, None));
             0
+        }
+        desktop::OUTSIDE_DOWN => {
+            enqueue(Event::Dismiss(
+                hwnd as usize,
+                Some(POINT {
+                    x: w as i32,
+                    y: l as i32,
+                }),
+            ));
+            1
         }
         WM_HSCROLL if !((l as HWND).is_null()) => {
             let v = unsafe { SendMessageW(l as HWND, TBM_GETPOS, 0, 0) }.clamp(0, 100) as u8;
@@ -218,7 +238,34 @@ fn position(hwnd: HWND, center: bool) {
         }
     }
 }
+fn show_dialog(hwnd: HWND, settings: bool) {
+    unsafe {
+        let minimized = IsIconic(hwnd) != 0;
+        let reposition = !settings
+            || minimized
+            || IsWindowVisible(hwnd) == 0
+            || MonitorFromWindow(hwnd, MONITOR_DEFAULTTONULL).is_null();
+        if minimized {
+            ShowWindow(hwnd, SW_RESTORE);
+        }
+        if reposition {
+            position(hwnd, settings);
+        }
+        // A background launcher can supply SW_HIDE for the first ShowWindow call.
+        SetWindowPos(
+            hwnd,
+            HWND_TOPMOST,
+            0,
+            0,
+            0,
+            0,
+            SWP_NOMOVE | SWP_NOSIZE | SWP_NOACTIVATE | SWP_SHOWWINDOW,
+        );
+        SetForegroundWindow(hwnd);
+    }
+}
 fn combo(hwnd: HWND, id: i32, items: &[(Option<String>, String)], current: Option<&str>) {
+    unsafe { SendDlgItemMessageW(hwnd, id, CB_RESETCONTENT, 0, 0) };
     let mut selected = usize::MAX;
     for (i, (key, label)) in items.iter().enumerate() {
         unsafe {
@@ -241,6 +288,31 @@ fn keep_offline(items: &mut Vec<(Option<String>, String)>, key: &Option<String>,
         items.push((key.clone(), format!("{scene}原设备（未连接）")));
     }
 }
+#[derive(Default, PartialEq)]
+struct SettingsForm {
+    devices: [i32; 4],
+    native_speaker: bool,
+    startup: bool,
+}
+impl SettingsForm {
+    fn read(h: HWND) -> Self {
+        Self {
+            devices: [2101, 2102, 2103, 2104]
+                .map(|id| unsafe { SendDlgItemMessageW(h, id, CB_GETCURSEL, 0, 0) as i32 }),
+            native_speaker: checked(h, 2105),
+            startup: checked(h, 2106),
+        }
+    }
+    fn audio_changed(&self, initial: &Self) -> bool {
+        self.devices != initial.devices || self.native_speaker != initial.native_speaker
+    }
+    fn startup_change(&self, initial: &Self) -> Option<bool> {
+        (self.startup != initial.startup).then_some(self.startup)
+    }
+    fn needs_settings_window(&self, h: HWND, saving: bool) -> bool {
+        (unsafe { IsWindowVisible(h) != 0 }) || saving || Self::read(h) != *self
+    }
+}
 struct Gui {
     host: HWND,
     instance: HINSTANCE,
@@ -257,16 +329,56 @@ struct Gui {
     pending: Option<(String, u8)>,
     outputs: Vec<(Option<String>, String)>,
     inputs: Vec<(Option<String>, String)>,
+    initial_form: SettingsForm,
+    waiting_for_devices: bool,
     saving: Option<u64>,
     seq: u64,
     closing: bool,
 }
 impl Gui {
+    fn new(
+        host: HWND,
+        instance: HINSTANCE,
+        worker: Worker,
+        preview: bool,
+        present: bool,
+        hotkeys_ok: bool,
+    ) -> Self {
+        Self {
+            host,
+            instance,
+            panel: null_mut(),
+            settings: null_mut(),
+            worker,
+            bridge: desktop::Bridge::start(host),
+            hook: null_mut(),
+            tray: false,
+            preview,
+            present,
+            hotkeys_ok,
+            output: None,
+            pending: None,
+            outputs: vec![],
+            inputs: vec![],
+            initial_form: SettingsForm::default(),
+            waiting_for_devices: false,
+            saving: None,
+            seq: 0,
+            closing: false,
+        }
+    }
     fn open(&mut self) -> Res<()> {
         unsafe {
             if !self.settings.is_null() {
-                SetForegroundWindow(self.settings);
-                return Ok(());
+                if self
+                    .initial_form
+                    .needs_settings_window(self.settings, self.saving.is_some())
+                {
+                    show_dialog(self.settings, true);
+                    return Ok(());
+                }
+                // A hidden, unedited settings dialog should not take over a speaker click.
+                self.close_settings(false);
             }
             if self.panel.is_null() {
                 self.panel = CreateDialogParamW(
@@ -282,36 +394,50 @@ impl Gui {
                 SendDlgItemMessageW(self.panel, 1004, TBM_SETRANGE, 1, 100 << 16);
             }
             self.update();
-            position(self.panel, false);
-            ShowWindow(self.panel, SW_SHOWNORMAL);
-            SetForegroundWindow(self.panel);
+            show_dialog(self.panel, false);
+            self.bridge_ui();
             self.worker.send(Command::Refresh);
         }
         Ok(())
     }
     fn hide(&mut self) {
         if !self.panel.is_null() {
+            let panel = std::mem::replace(&mut self.panel, null_mut());
+            self.bridge_ui();
             unsafe {
-                DestroyWindow(self.panel);
+                DestroyWindow(panel);
             }
-            self.panel = null_mut();
             self.present = false;
         }
     }
+    fn watched_panel(&self) -> HWND {
+        if !self.preview
+            && self.settings.is_null()
+            && !self.panel.is_null()
+            && unsafe { IsWindowVisible(self.panel) } != 0
+        {
+            self.panel
+        } else {
+            null_mut()
+        }
+    }
     fn bridge_ui(&mut self) {
-        if self.preview {
+        if self.preview || self.closing {
             return;
         }
-        let wanted = self.bridge.enabled && desktop::connected();
-        if wanted && self.hook.is_null() {
+        let speaker = self.bridge.enabled && desktop::connected();
+        let panel = self.watched_panel();
+        desktop::watch_mouse(panel, speaker);
+        let need_hook = speaker || !panel.is_null();
+        if need_hook && self.hook.is_null() {
             self.hook = desktop::hook(self.host);
-        } else if !wanted && !self.hook.is_null() {
+        } else if !need_hook && !self.hook.is_null() {
             unsafe {
                 UnhookWindowsHookEx(self.hook);
             }
             self.hook = null_mut();
         }
-        let show_tray = !wanted || self.hook.is_null();
+        let show_tray = !speaker || self.hook.is_null();
         if self.tray != show_tray && desktop::tray(self.host, show_tray, self.instance) {
             self.tray = show_tray;
         }
@@ -330,6 +456,10 @@ impl Gui {
     }
     fn update(&mut self) {
         let v = self.worker.view.lock().unwrap().clone();
+        if !self.settings.is_null() && self.waiting_for_devices && v.ready {
+            self.load_settings_devices(&v);
+            self.initial_form.devices = SettingsForm::read(self.settings).devices;
+        }
         if !self.preview {
             self.bridge.enable(v.config.native_speaker);
         }
@@ -444,21 +574,8 @@ impl Gui {
             text(h, 116, "只读预览");
         }
     }
-    fn open_settings(&mut self) -> Res<()> {
-        if !self.settings.is_null() {
-            unsafe {
-                SetForegroundWindow(self.settings);
-            }
-            return Ok(());
-        }
-        if self.panel.is_null() {
-            self.open()?;
-        }
-        let v = self.worker.view.lock().unwrap().clone();
-        if !v.ready {
-            error(self.panel, "正在读取音频设备，请稍后再试。");
-            return Ok(());
-        }
+    fn load_settings_devices(&mut self, v: &worker::View) {
+        let h = self.settings;
         self.outputs = v
             .state
             .devices
@@ -478,6 +595,24 @@ impl Gui {
             keep_offline(&mut self.outputs, &profile.output_id, name);
             keep_offline(&mut self.inputs, &profile.input_id, name);
         }
+        combo(h, 2101, &self.outputs, v.config.work.output_id.as_deref());
+        combo(h, 2102, &self.inputs, v.config.work.input_id.as_deref());
+        combo(h, 2103, &self.outputs, v.config.game.output_id.as_deref());
+        combo(h, 2104, &self.inputs, v.config.game.input_id.as_deref());
+        for id in [2101, 2102, 2103, 2104] {
+            enable(h, id, v.ready);
+        }
+        self.waiting_for_devices = !v.ready;
+    }
+    fn open_settings(&mut self) -> Res<()> {
+        if !self.settings.is_null() {
+            show_dialog(self.settings, true);
+            return Ok(());
+        }
+        if self.panel.is_null() {
+            self.open()?;
+        }
+        let v = self.worker.view.lock().unwrap().clone();
         unsafe {
             let h = CreateDialogParamW(
                 self.instance,
@@ -490,19 +625,22 @@ impl Gui {
                 return Err(std::io::Error::last_os_error().into());
             }
             self.settings = h;
-            combo(h, 2101, &self.outputs, v.config.work.output_id.as_deref());
-            combo(h, 2102, &self.inputs, v.config.work.input_id.as_deref());
-            combo(h, 2103, &self.outputs, v.config.game.output_id.as_deref());
-            combo(h, 2104, &self.inputs, v.config.game.input_id.as_deref());
             check(h, 2105, v.config.native_speaker);
-            check(h, 2106, desktop::startup_enabled().unwrap_or(false));
+            match desktop::STARTUP.enabled() {
+                Ok(on) => check(h, 2106, on),
+                Err(_) => {
+                    text(h, 2106, "开机自启动（无法读取）");
+                    enable(h, 2106, false);
+                }
+            }
+            self.load_settings_devices(&v);
+            self.initial_form = SettingsForm::read(h);
             enable(h, IDOK, !self.preview);
             enable(h, 2107, !self.preview);
             EnableWindow(self.panel, 0);
             ShowWindow(self.panel, SW_HIDE);
-            position(h, true);
-            ShowWindow(h, SW_SHOW);
-            SetForegroundWindow(h);
+            self.bridge_ui();
+            show_dialog(h, true);
         }
         Ok(())
     }
@@ -541,6 +679,15 @@ impl Gui {
             return;
         }
         let h = self.settings;
+        let form = SettingsForm::read(h);
+        let startup = form.startup_change(&self.initial_form);
+        if !form.audio_changed(&self.initial_form) {
+            match desktop::STARTUP.apply(startup) {
+                Ok(_) => self.close_settings(true),
+                Err(e) => error(h, &format!("无法保存开机自启动设置：{e}")),
+            }
+            return;
+        }
         let mut cfg = self.worker.view.lock().unwrap().config.clone();
         cfg.work.output_id = choice(h, 2101, &self.outputs);
         cfg.game.output_id = choice(h, 2103, &self.outputs);
@@ -553,12 +700,12 @@ impl Gui {
         }
         cfg.work.input_id = choice(h, 2102, &self.inputs);
         cfg.game.input_id = choice(h, 2104, &self.inputs);
-        cfg.native_speaker = checked(h, 2105);
+        cfg.native_speaker = form.native_speaker;
         self.seq += 1;
         self.saving = Some(self.seq);
         enable(h, IDOK, false);
         self.worker
-            .send(Command::Save(self.seq, Box::new(cfg), checked(h, 2106)));
+            .send(Command::Save(self.seq, Box::new(cfg), startup));
     }
     fn quit(&mut self) {
         if !self.closing {
@@ -580,7 +727,7 @@ impl Gui {
                 }
             }
             Event::Toggle => {
-                if self.panel.is_null() || !self.settings.is_null() {
+                if !self.settings.is_null() || unsafe { IsWindowVisible(self.panel) } == 0 {
                     self.open()?;
                 } else {
                     self.hide();
@@ -599,11 +746,10 @@ impl Gui {
                 }
             }
             Event::Settings(id) => self.settings_click(id),
-            Event::Dismiss(h) => {
-                if !self.preview
-                    && self.settings.is_null()
-                    && self.panel as usize == h
-                    && unsafe { GetForegroundWindow() } != self.panel
+            Event::Dismiss(h, point) => {
+                if self.watched_panel() as usize == h
+                    && unsafe { IsWindowEnabled(self.panel) } != 0
+                    && desktop::should_dismiss(self.panel, self.host, self.tray, point)
                 {
                     self.hide();
                 }
@@ -670,19 +816,37 @@ pub fn panel_diagnostics() -> serde_json::Value {
         }
         let mut owner = 0;
         GetWindowThreadProcessId(host, &mut owner);
-        let mut panel = null_mut();
-        let title = wide("声景 · 声音控制");
-        let dialog = wide("#32770");
-        loop {
-            panel = FindWindowExW(null_mut(), panel, dialog.as_ptr(), title.as_ptr());
-            if panel.is_null() {
-                return serde_json::json!({"Visible":false});
+        let dialog = |name: &str| {
+            let title = wide(name);
+            let class = wide("#32770");
+            let mut window = null_mut();
+            loop {
+                window = FindWindowExW(null_mut(), window, class.as_ptr(), title.as_ptr());
+                let mut process = 0;
+                if window.is_null()
+                    || (GetWindowThreadProcessId(window, &mut process) != 0 && process == owner)
+                {
+                    break window;
+                }
             }
-            let mut process = 0;
-            GetWindowThreadProcessId(panel, &mut process);
-            if process == owner {
-                break;
-            }
+        };
+        let panel = dialog("声景 · 声音控制");
+        let settings = dialog("声景 · 设备与偏好");
+        let mut clicks = 0;
+        let responsive = SendMessageTimeoutW(
+            host,
+            QUERY_SPEAKER_CLICKS,
+            0,
+            0,
+            SMTO_ABORTIFHUNG | SMTO_BLOCK,
+            300,
+            &mut clicks,
+        ) != 0;
+        let mut info = serde_json::json!({"Visible":IsWindowVisible(panel)!=0, "HostResponsive":responsive, "SpeakerClicks":responsive.then_some(clicks),
+            "SettingsOpen":!settings.is_null(), "SettingsVisible":IsWindowVisible(settings)!=0,
+            "SettingsMinimized":IsIconic(settings)!=0});
+        if panel.is_null() {
+            return info;
         }
         let mut r = RECT::default();
         let mut screen = MONITORINFO {
@@ -695,13 +859,17 @@ pub fn panel_diagnostics() -> serde_json::Value {
                 &mut screen,
             ) == 0
         {
-            return serde_json::Value::Null;
+            return info;
         }
         let work = screen.rcWork;
         let ex = GetWindowLongPtrW(panel, GWL_EXSTYLE) as u32;
-        serde_json::json!({"Visible":IsWindowVisible(panel)!=0,"Bounds":[r.left,r.top,r.right,r.bottom],
-            "WorkArea":[work.left,work.top,work.right,work.bottom],"RightGapPx":work.right-r.right,
-            "BottomGapPx":work.bottom-r.bottom,"ToolWindow":ex & WS_EX_TOOLWINDOW!=0})
+        info["Enabled"] = (IsWindowEnabled(panel) != 0).into();
+        info["Bounds"] = serde_json::json!([r.left, r.top, r.right, r.bottom]);
+        info["WorkArea"] = serde_json::json!([work.left, work.top, work.right, work.bottom]);
+        info["RightGapPx"] = (work.right - r.right).into();
+        info["BottomGapPx"] = (work.bottom - r.bottom).into();
+        info["ToolWindow"] = (ex & WS_EX_TOOLWINDOW != 0).into();
+        info
     }
 }
 pub fn request_quit() -> Res<()> {
@@ -731,16 +899,6 @@ pub fn launch(
 ) -> Res<()> {
     unsafe {
         let suffix = if preview { ".Preview" } else { "" };
-        let m = CreateMutexW(
-            null(),
-            0,
-            wide(&format!(r"Local\SoundScene.Instance{suffix}")).as_ptr(),
-        );
-        if m.is_null() {
-            return Err(std::io::Error::last_os_error().into());
-        }
-        let existing = GetLastError() == ERROR_ALREADY_EXISTS;
-        let _mutex = Handle(m);
         let signal = CreateEventW(
             null(),
             0,
@@ -751,8 +909,20 @@ pub fn launch(
             return Err(std::io::Error::last_os_error().into());
         }
         let _signal = Handle(signal);
+        let m = CreateMutexW(
+            null(),
+            0,
+            wide(&format!(r"Local\SoundScene.Instance{suffix}")).as_ptr(),
+        );
+        if m.is_null() {
+            return Err(std::io::Error::last_os_error().into());
+        }
+        let existing = GetLastError() == ERROR_ALREADY_EXISTS;
+        let _mutex = Handle(m);
         if existing {
-            SetEvent(signal);
+            if !background && SetEvent(signal) == 0 {
+                return Err(std::io::Error::last_os_error().into());
+            }
             return Ok(());
         }
         let instance = GetModuleHandleW(null());
@@ -800,26 +970,7 @@ pub fn launch(
             }
         }
         let worker = Worker::start(host as usize, dir, config, preview);
-        let mut app = Gui {
-            host,
-            instance,
-            panel: null_mut(),
-            settings: null_mut(),
-            worker,
-            bridge: desktop::Bridge::start(host),
-            hook: null_mut(),
-            tray: false,
-            preview,
-            present,
-            hotkeys_ok,
-            output: None,
-            pending: None,
-            outputs: vec![],
-            inputs: vec![],
-            saving: None,
-            seq: 0,
-            closing: false,
-        };
+        let mut app = Gui::new(host, instance, worker, preview, present, hotkeys_ok);
         if !background {
             enqueue(Event::Open);
         }
@@ -865,6 +1016,10 @@ pub fn launch(
                 }
             }
         })();
+        app.closing = true;
+        if !preview {
+            desktop::watch_mouse(null_mut(), false);
+        }
         if !app.hook.is_null() {
             UnhookWindowsHookEx(app.hook);
         }

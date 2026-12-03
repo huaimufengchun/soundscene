@@ -28,7 +28,7 @@ pub enum Command {
     Mute(String),
     Volume(String, u8),
     Quiet(bool),
-    Save(u64, Box<Config>, bool),
+    Save(u64, Box<Config>, Option<bool>),
     Quit,
 }
 pub struct Worker {
@@ -181,14 +181,9 @@ fn run(
                                     return Err("请选择两个不同的输出设备。".into());
                                 }
                                 rules.release(a)?;
-                                let was = crate::desktop::startup_enabled()?;
-                                if was != login {
-                                    crate::desktop::set_startup(login)?;
-                                }
+                                let was = crate::desktop::STARTUP.apply(login)?;
                                 if let Err(e) = cfg.save(&rules.dir) {
-                                    if was != login {
-                                        crate::desktop::set_startup(was)?;
-                                    }
+                                    crate::desktop::STARTUP.apply(was)?;
                                     return Err(e);
                                 }
                                 rules.config = *cfg;

@@ -2,11 +2,13 @@
 
 工作用音箱，游戏用耳机。声景把这两套设备放进 Windows 任务栏的一个小面板。开启自动静音后，在工作模式下使用麦克风，音箱会暂时静音，录音结束后恢复原来的状态。
 
-**[下载声景 0.2.2 便携版（64 位 Windows）](https://github.com/huaimufengchun/soundscene/releases/download/v0.2.2/SoundScene-0.2.2-win-x64.zip)**
+**[下载声景 0.2.5 便携版（64 位 Windows）](https://github.com/huaimufengchun/soundscene/releases/download/v0.2.5/SoundScene-0.2.5-win-x64.zip)**
 
 ## 使用方法
 
-解压后双击 `SoundScene.exe`，主程序约 418 KiB。首次打开「设备与偏好」，给「工作」选音箱，给「游戏」选耳机。以后点击任务栏喇叭就能打开面板。
+解压到固定文件夹，双击 `SoundScene.exe`（约 422 KiB）。在「设备与偏好」里给「工作」选音箱、给「游戏」选耳机，然后保存。
+
+点任务栏喇叭打开竖向面板，点面板外的空白处即可收起。想让声景在登录 Windows 后自动运行，在「设备与偏好」勾选「开机自启动」并保存。
 
 | 快捷键 | 操作 |
 | --- | --- |
