@@ -1,7 +1,7 @@
 use crate::{
     desktop, drawing,
     model::{Config, Res, wide},
-    worker::{self, Command, Worker},
+    worker::{self, Command, DeviceChoices, SettingsChange, Worker},
 };
 use std::{
     cell::{Cell, RefCell},
@@ -279,9 +279,8 @@ fn combo(hwnd: HWND, id: i32, items: &[(Option<String>, String)], current: Optio
         SendDlgItemMessageW(hwnd, id, CB_SETCURSEL, selected, 0);
     }
 }
-fn choice(hwnd: HWND, id: i32, items: &[(Option<String>, String)]) -> Option<String> {
-    let n = unsafe { SendDlgItemMessageW(hwnd, id, CB_GETCURSEL, 0, 0) };
-    items.get(n as usize).and_then(|x| x.0.clone())
+fn choice(items: &[(Option<String>, String)], index: i32) -> Option<String> {
+    items.get(index as usize).and_then(|x| x.0.clone())
 }
 fn keep_offline(items: &mut Vec<(Option<String>, String)>, key: &Option<String>, scene: &str) {
     if key.is_some() && !items.iter().any(|(id, _)| id == key) {
@@ -303,11 +302,23 @@ impl SettingsForm {
             startup: checked(h, 2106),
         }
     }
-    fn audio_changed(&self, initial: &Self) -> bool {
-        self.devices != initial.devices || self.native_speaker != initial.native_speaker
-    }
-    fn startup_change(&self, initial: &Self) -> Option<bool> {
-        (self.startup != initial.startup).then_some(self.startup)
+    fn changes(
+        &self,
+        initial: &Self,
+        outputs: &[(Option<String>, String)],
+        inputs: &[(Option<String>, String)],
+    ) -> SettingsChange {
+        SettingsChange {
+            devices: (self.devices != initial.devices).then(|| DeviceChoices {
+                work_output: choice(outputs, self.devices[0]),
+                work_input: choice(inputs, self.devices[1]),
+                game_output: choice(outputs, self.devices[2]),
+                game_input: choice(inputs, self.devices[3]),
+            }),
+            native_speaker: (self.native_speaker != initial.native_speaker)
+                .then_some(self.native_speaker),
+            startup: (self.startup != initial.startup).then_some(self.startup),
+        }
     }
     fn needs_settings_window(&self, h: HWND, saving: bool) -> bool {
         (unsafe { IsWindowVisible(h) != 0 }) || saving || Self::read(h) != *self
@@ -465,15 +476,16 @@ impl Gui {
         }
         self.bridge_ui();
         if let Some(id) = self.saving
-            && let Some((done, ok)) = v.saved
+            && let Some((done, outcome)) = v.saved
             && done == id
         {
             self.saving = None;
-            if ok {
-                self.close_settings(true);
-            } else {
-                enable(self.settings, IDOK, true);
-                error(self.settings, &v.error);
+            match outcome {
+                Ok(()) => self.close_settings(true),
+                Err(message) => {
+                    enable(self.settings, IDOK, true);
+                    error(self.settings, &message);
+                }
             }
         }
         if self.panel.is_null() {
@@ -680,32 +692,15 @@ impl Gui {
         }
         let h = self.settings;
         let form = SettingsForm::read(h);
-        let startup = form.startup_change(&self.initial_form);
-        if !form.audio_changed(&self.initial_form) {
-            match desktop::STARTUP.apply(startup) {
-                Ok(_) => self.close_settings(true),
-                Err(e) => error(h, &format!("无法保存开机自启动设置：{e}")),
-            }
+        if form == self.initial_form {
+            self.close_settings(true);
             return;
         }
-        let mut cfg = self.worker.view.lock().unwrap().config.clone();
-        cfg.work.output_id = choice(h, 2101, &self.outputs);
-        cfg.game.output_id = choice(h, 2103, &self.outputs);
-        if cfg.work.output_id.is_none()
-            || cfg.game.output_id.is_none()
-            || cfg.work.output_id == cfg.game.output_id
-        {
-            error(h, "请选择两个不同的输出设备。");
-            return;
-        }
-        cfg.work.input_id = choice(h, 2102, &self.inputs);
-        cfg.game.input_id = choice(h, 2104, &self.inputs);
-        cfg.native_speaker = form.native_speaker;
+        let change = form.changes(&self.initial_form, &self.outputs, &self.inputs);
         self.seq += 1;
         self.saving = Some(self.seq);
         enable(h, IDOK, false);
-        self.worker
-            .send(Command::Save(self.seq, Box::new(cfg), startup));
+        self.worker.send(Command::Save(self.seq, change));
     }
     fn quit(&mut self) {
         if !self.closing {

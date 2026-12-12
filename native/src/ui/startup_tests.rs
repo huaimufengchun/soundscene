@@ -7,6 +7,7 @@ use windows_sys::Win32::System::Registry::{
 struct TestSettings {
     key: String,
     dialog: HWND,
+    dir: PathBuf,
 }
 
 impl Drop for TestSettings {
@@ -15,11 +16,12 @@ impl Drop for TestSettings {
             DestroyWindow(self.dialog);
             RegDeleteKeyW(HKEY_CURRENT_USER, wide(&self.key).as_ptr());
         }
+        let _ = std::fs::remove_dir_all(&self.dir);
     }
 }
 
 #[test]
-fn startup_switch_saves_without_any_audio_devices() {
+fn preferences_save_without_audio_devices_and_validate_device_edits() {
     let dialog = unsafe {
         CreateDialogParamW(
             GetModuleHandleW(null()),
@@ -30,18 +32,24 @@ fn startup_switch_saves_without_any_audio_devices() {
         )
     };
     assert!(!dialog.is_null());
+    let name = format!(
+        "SoundScene-StartupTest-{}-{}",
+        std::process::id(),
+        std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .unwrap()
+            .as_nanos()
+    );
+    let dir = std::env::temp_dir().join(&name);
+    std::fs::create_dir(&dir).unwrap();
     let fixture = TestSettings {
-        key: format!(
-            r"Software\SoundScene-StartupTest-{}-{}",
-            std::process::id(),
-            std::time::SystemTime::now()
-                .duration_since(std::time::UNIX_EPOCH)
-                .unwrap()
-                .as_nanos()
-        ),
+        key: format!(r"Software\{name}"),
         dialog,
+        dir,
     };
     let entry = StartupEntry(&fixture.key);
+    let mut config = Config::default();
+    check(dialog, 2105, config.native_speaker);
     let toggle = unsafe { GetDlgItem(dialog, 2106) };
     let mut caption = [0; 32];
     let len = unsafe { GetWindowTextW(toggle, caption.as_mut_ptr(), caption.len() as i32) };
@@ -66,14 +74,12 @@ fn startup_switch_saves_without_any_audio_devices() {
         assert_eq!(initial.devices, [-1; 4]);
         unsafe { SendMessageW(toggle, BM_CLICK, 0, 0) };
         let form = SettingsForm::read(dialog);
-        assert_eq!(form.startup_change(&initial), Some(want));
-        assert!(!form.audio_changed(&initial));
+        let change = form.changes(&initial, &[], &[]);
+        assert_eq!(change.startup, Some(want));
+        assert!(change.devices.is_none() && change.native_speaker.is_none());
         // Edits stay in the dialog until Save. Cancelling writes nothing.
         assert_eq!(entry.enabled().unwrap(), previous);
-        assert_eq!(
-            entry.apply(form.startup_change(&initial)).unwrap(),
-            Some(previous)
-        );
+        change.save(&mut config, &fixture.dir, &entry).unwrap();
         assert_eq!(entry.enabled().unwrap(), want);
         assert_eq!(entry.apply(Some(want)).unwrap(), None);
         if want {
@@ -103,7 +109,59 @@ fn startup_switch_saves_without_any_audio_devices() {
     let initial = SettingsForm::read(dialog);
     unsafe { SendDlgItemMessageW(dialog, 2105, BM_CLICK, 0, 0) };
     let changed = SettingsForm::read(dialog);
-    assert!(changed.audio_changed(&initial));
-    assert_eq!(changed.startup_change(&initial), None);
-    assert_eq!(entry.apply(None).unwrap(), None);
+    let change = changed.changes(&initial, &[], &[]);
+    assert!(change.devices.is_none());
+    assert_eq!(change.startup, None);
+    assert_eq!(change.native_speaker, Some(false));
+    // These fields may have been updated by a shortcut while the dialog was open.
+    config.active_scene = "game".into();
+    config.auto_quiet = false;
+    change.save(&mut config, &fixture.dir, &entry).unwrap();
+    let saved = Config::load(&fixture.dir).unwrap();
+    assert!(!saved.native_speaker && !saved.auto_quiet);
+    assert_eq!(saved.active_scene, "game");
+    assert!(saved.work.output_id.is_none() && saved.game.output_id.is_none());
+
+    let initial = SettingsForm::read(dialog);
+    check(dialog, 2105, true);
+    check(dialog, 2106, true);
+    let form = SettingsForm::read(dialog);
+    let file_as_directory = fixture.dir.join("settings.json");
+    assert!(
+        form.changes(&initial, &[], &[])
+            .save(&mut config, &file_as_directory, &entry)
+            .is_err()
+    );
+    assert!(!entry.enabled().unwrap() && !config.native_speaker);
+
+    let outputs = [(Some("speaker".to_owned()), "音箱".to_owned())];
+    let mut edited = form;
+    edited.devices[0] = 0;
+    assert!(
+        edited
+            .changes(&initial, &outputs, &[])
+            .save(&mut config, &fixture.dir, &entry)
+            .is_err()
+    );
+    assert!(!entry.enabled().unwrap() && !config.native_speaker);
+    edited.devices[2] = 0;
+    assert!(
+        edited
+            .changes(&initial, &outputs, &[])
+            .save(&mut config, &fixture.dir, &entry)
+            .is_err()
+    );
+    let outputs = [
+        (Some("speaker".to_owned()), "音箱".to_owned()),
+        (Some("headset".to_owned()), "耳机".to_owned()),
+    ];
+    edited.devices[2] = 1;
+    edited
+        .changes(&initial, &outputs, &[])
+        .save(&mut config, &fixture.dir, &entry)
+        .unwrap();
+    let saved = Config::load(&fixture.dir).unwrap();
+    assert_eq!(saved.work.output_id.as_deref(), Some("speaker"));
+    assert_eq!(saved.game.output_id.as_deref(), Some("headset"));
+    assert!(saved.native_speaker && entry.enabled().unwrap());
 }

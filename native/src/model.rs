@@ -120,116 +120,223 @@ pub trait Backend {
 }
 #[derive(Serialize, Deserialize)]
 #[serde(rename_all = "PascalCase")]
-struct Lease {
+struct RecoveryRecord {
     device_id: String,
     was_muted: bool,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    also_restore: Vec<String>,
+}
+// Only outputs that were unmuted before SoundScene took over need restoration.
+struct MuteRecovery {
+    file: PathBuf,
+    devices: Vec<String>,
+}
+impl MuteRecovery {
+    fn store(&mut self, devices: Vec<String>) -> Res<()> {
+        if let Some((first, others)) = devices.split_first() {
+            atomic_write(
+                &self.file,
+                &RecoveryRecord {
+                    device_id: first.clone(),
+                    was_muted: false,
+                    also_restore: others.to_vec(),
+                },
+            )?;
+        } else {
+            match fs::remove_file(&self.file) {
+                Ok(()) => (),
+                Err(e) if e.kind() == std::io::ErrorKind::NotFound => (),
+                Err(e) => return Err(e.into()),
+            }
+        }
+        self.devices = devices;
+        Ok(())
+    }
+    fn track(&mut self, id: &str, track: bool) -> Res<()> {
+        if self.devices.iter().any(|d| d == id) == track {
+            return Ok(());
+        }
+        let mut devices = self.devices.clone();
+        if track {
+            devices.push(id.to_owned());
+        } else {
+            devices.retain(|d| d != id);
+        }
+        self.store(devices)
+    }
+    fn load(&mut self) -> Res<()> {
+        let bytes = match fs::read(&self.file) {
+            Ok(bytes) => bytes,
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Ok(()),
+            Err(e) => return Err(e.into()),
+        };
+        let record: RecoveryRecord =
+            serde_json::from_slice(bytes.strip_prefix(&[0xef, 0xbb, 0xbf]).unwrap_or(&bytes))?;
+        self.devices = record.also_restore;
+        if !record.was_muted {
+            self.devices.insert(0, record.device_id);
+        }
+        if self.devices.is_empty() {
+            self.store(Vec::new())?;
+        }
+        Ok(())
+    }
+    fn restore(&mut self, audio: &impl Backend, device: &mut Device) -> Res<()> {
+        if self.devices.contains(&device.id) {
+            device.muted = audio.mute(&device.id)?;
+            set_quiet_mute(audio, device, false)?;
+            self.track(&device.id, false)?;
+        }
+        Ok(())
+    }
+}
+fn set_quiet_mute(audio: &impl Backend, device: &mut Device, muted: bool) -> Res<()> {
+    if device.muted != muted {
+        audio.set_mute(&device.id, muted)?;
+        device.muted = audio.mute(&device.id)?;
+        if device.muted != muted {
+            return Err("音箱静音状态尚未生效，将重试。".into());
+        }
+    }
+    Ok(())
+}
+#[derive(PartialEq)]
+enum QuietPhase {
+    Applying,
+    Muted,
+    Overridden,
+}
+struct QuietTarget {
+    id: String,
+    phase: QuietPhase,
 }
 pub struct Rules {
     pub config: Config,
     pub dir: PathBuf,
-    lease: Option<Lease>,
+    current: Option<QuietTarget>,
+    recovery: MuteRecovery,
     idle_since: Option<Instant>,
-    overridden: bool,
 }
 impl Rules {
     pub fn new(dir: PathBuf, config: Config) -> Self {
         Self {
+            recovery: MuteRecovery {
+                file: dir.join("quiet-recovery.json"),
+                devices: Vec::new(),
+            },
             config,
             dir,
-            lease: None,
+            current: None,
             idle_since: None,
-            overridden: false,
         }
     }
-    fn journal(&self) -> PathBuf {
-        self.dir.join("quiet-recovery.json")
+    pub fn load_recovery(&mut self) -> Res<()> {
+        self.recovery.load()
     }
-    fn forget(&mut self) -> Res<()> {
-        match fs::remove_file(self.journal()) {
-            Ok(()) => (),
-            Err(e) if e.kind() == std::io::ErrorKind::NotFound => (),
-            Err(e) => return Err(e.into()),
+    pub fn restore_available(&mut self, audio: &impl Backend, state: &mut Snapshot) -> Res<()> {
+        if self.recovery.devices.is_empty() {
+            return Ok(());
         }
-        self.lease = None;
-        Ok(())
-    }
-    pub fn recover(&mut self, audio: &impl Backend) -> Res<()> {
-        match fs::read(self.journal()) {
-            Ok(bytes) => {
-                self.lease = Some(serde_json::from_slice(
-                    bytes.strip_prefix(&[0xef, 0xbb, 0xbf]).unwrap_or(&bytes),
-                )?)
+        let mut result = Ok(());
+        for device in &mut state.devices {
+            if self.current.as_ref().is_none_or(|t| t.id != device.id)
+                && let Err(e) = self.recovery.restore(audio, device)
+            {
+                result = Err(e);
             }
-            Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Ok(()),
-            Err(e) => return Err(e.into()),
         }
-        self.release(audio)
+        result
     }
     pub fn quiet(&self) -> bool {
-        self.lease.is_some()
+        self.current
+            .as_ref()
+            .is_some_and(|t| t.phase == QuietPhase::Muted)
+    }
+    pub fn finish(&mut self, audio: &impl Backend) -> Res<()> {
+        if self.recovery.devices.is_empty() {
+            return Ok(());
+        }
+        self.current = None;
+        self.restore_available(audio, &mut audio.read()?)
     }
     pub fn deadline(&self) -> Option<Instant> {
         self.idle_since.map(|t| t + Duration::from_millis(900))
     }
-    pub fn release(&mut self, audio: &impl Backend) -> Res<()> {
-        if let Some(lease) = &self.lease {
-            if !lease.was_muted && audio.mute(&lease.device_id)? {
-                audio.set_mute(&lease.device_id, false)?;
-            }
-            self.forget()?;
-        }
+    pub fn release(&mut self, audio: &impl Backend, state: &mut Snapshot) -> Res<()> {
         self.idle_since = None;
+        if let Some(target) = self.current.take()
+            && let Some(device) = state.devices.iter_mut().find(|d| d.id == target.id)
+        {
+            self.recovery.restore(audio, device)?;
+        }
         Ok(())
     }
-    pub fn observe(&mut self, audio: &impl Backend, state: &Snapshot, now: Instant) -> Res<()> {
-        let work = self.config.work.output_id.as_deref();
-        if !self.config.auto_quiet || work.is_none() || work != state.outputs[1].as_deref() {
-            self.release(audio)?;
-            self.overridden = false;
+    pub fn observe(&mut self, audio: &impl Backend, state: &mut Snapshot, now: Instant) -> Res<()> {
+        let work = self.config.work.output_id.as_ref();
+        let selected =
+            self.config.auto_quiet && work.is_some() && work == state.outputs[1].as_ref();
+        if self
+            .current
+            .as_ref()
+            .is_some_and(|t| !selected || Some(&t.id) != work)
+        {
+            self.release(audio, state)?;
+        }
+        if !selected {
             return Ok(());
         }
         if state.recording.is_empty() {
-            if self.quiet() || self.overridden {
+            if self.current.is_some() {
                 let since = *self.idle_since.get_or_insert(now);
                 if now.duration_since(since) >= Duration::from_millis(900) {
-                    self.release(audio)?;
-                    self.overridden = false;
+                    self.release(audio, state)?;
                 }
             }
             return Ok(());
         }
         self.idle_since = None;
-        if let Some(lease) = &self.lease {
-            if !audio.mute(&lease.device_id)? {
-                self.forget()?;
-                self.overridden = true;
+        let Some(device) = state
+            .devices
+            .iter_mut()
+            .find(|d| Some(&d.id) == state.outputs[1].as_ref())
+        else {
+            return Ok(());
+        };
+        if self.current.is_none() {
+            device.muted = audio.mute(&device.id)?;
+            if !device.muted {
+                self.recovery.track(&device.id, true)?;
             }
-        } else if !self.overridden {
-            let id = self.config.work.output_id.as_ref().unwrap();
-            let lease = Lease {
-                device_id: id.clone(),
-                was_muted: audio.mute(id)?,
-            };
-            atomic_write(&self.journal(), &lease)?;
-            self.lease = Some(lease);
-            let l = self.lease.as_ref().unwrap();
-            if !l.was_muted {
-                audio.set_mute(&l.device_id, true)?;
+        }
+        let target = self.current.get_or_insert_with(|| QuietTarget {
+            id: device.id.clone(),
+            phase: QuietPhase::Applying,
+        });
+        match target.phase {
+            QuietPhase::Applying => {
+                set_quiet_mute(audio, device, true)?;
+                target.phase = QuietPhase::Muted;
             }
+            QuietPhase::Muted if !device.muted => {
+                self.recovery.track(&device.id, false)?;
+                target.phase = QuietPhase::Overridden;
+            }
+            _ => (),
         }
         Ok(())
     }
     pub fn manual_mute(&mut self, audio: &impl Backend, id: &str, muted: bool) -> Res<()> {
         audio.set_mute(id, muted)?;
-        if self.lease.as_ref().is_some_and(|l| l.device_id == id) {
-            self.forget()?;
-            self.overridden = true;
+        self.recovery.track(id, false)?;
+        if let Some(target) = &mut self.current
+            && target.id == id
+        {
+            target.phase = QuietPhase::Overridden;
         }
         Ok(())
     }
-    pub fn apply(&mut self, audio: &impl Backend, game: bool) -> Res<()> {
+    pub fn apply(&mut self, audio: &impl Backend, state: &mut Snapshot, game: bool) -> Res<()> {
         let profile = self.config.profile(game).clone();
-        let state = audio.read()?;
         let id = profile
             .output_id
             .as_deref()
@@ -245,12 +352,21 @@ impl Rules {
         if self.config.work.output_id == self.config.game.output_id {
             return Err("工作和游戏需要选择不同的输出。".into());
         }
-        let before = if self.quiet() {
-            self.release(audio)?;
-            audio.read()?
-        } else {
-            state
-        };
+        if self
+            .current
+            .as_ref()
+            .is_some_and(|t| t.phase != QuietPhase::Overridden)
+        {
+            self.release(audio, state)?;
+        }
+        // Settle any old mute on endpoints this transaction will take over.
+        for device in &mut state.devices {
+            if device.id == id || (game && Some(&device.id) == self.config.work.output_id.as_ref())
+            {
+                self.recovery.restore(audio, device)?;
+            }
+        }
+        let before = state;
         let mut next = self.config.clone();
         next.active_scene = if game { "game" } else { "work" }.into();
         let perform = || -> Res<()> {
@@ -292,7 +408,7 @@ impl Rules {
             .into());
         }
         self.config = next;
-        self.overridden = false;
+        self.current = None;
         self.idle_since = None;
         Ok(())
     }

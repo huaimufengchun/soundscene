@@ -2,12 +2,18 @@ use crate::model::{Backend, Config, Device, Res, Rules, Snapshot};
 use std::{
     cell::{Cell, RefCell},
     fs,
-    path::Path,
+    path::{Path, PathBuf},
     time::{Duration, Instant},
 };
 struct Fake {
     state: RefCell<Snapshot>,
     fail_role: Cell<Option<usize>>,
+    #[cfg(test)]
+    fail_next_mute: Cell<bool>,
+    #[cfg(test)]
+    ignore_next_mute: Cell<bool>,
+    #[cfg(test)]
+    reads: Cell<usize>,
 }
 impl Fake {
     fn new() -> Self {
@@ -35,6 +41,12 @@ impl Fake {
                 recording: Vec::new(),
             }),
             fail_role: Cell::new(None),
+            #[cfg(test)]
+            fail_next_mute: Cell::new(false),
+            #[cfg(test)]
+            ignore_next_mute: Cell::new(false),
+            #[cfg(test)]
+            reads: Cell::new(0),
         }
     }
     fn capture(&self, on: bool) {
@@ -43,6 +55,8 @@ impl Fake {
 }
 impl Backend for Fake {
     fn read(&self) -> Res<Snapshot> {
+        #[cfg(test)]
+        self.reads.set(self.reads.get() + 1);
         Ok(self.state.borrow().clone())
     }
     fn mute(&self, id: &str) -> Res<bool> {
@@ -54,6 +68,14 @@ impl Backend for Fake {
             .muted)
     }
     fn set_mute(&self, id: &str, muted: bool) -> Res<()> {
+        #[cfg(test)]
+        if self.fail_next_mute.replace(false) {
+            return Err("模拟临时静音错误".into());
+        }
+        #[cfg(test)]
+        if self.ignore_next_mute.replace(false) {
+            return Ok(());
+        }
         self.state
             .borrow_mut()
             .devices
@@ -80,15 +102,18 @@ fn expect(p: bool, label: &str) -> Res<()> {
         Err(label.to_string().into())
     }
 }
+fn configured_rules(dir: PathBuf) -> Rules {
+    let mut cfg = Config::default();
+    cfg.work.output_id = Some("speaker".into());
+    cfg.game.output_id = Some("headset".into());
+    Rules::new(dir, cfg)
+}
 fn scenarios(dir: &Path) -> Res<Vec<&'static str>> {
     let mut passed = Vec::new();
     let mut test = |name, case: fn(&Fake, &mut Rules) -> Res<()>| -> Res<()> {
         let folder = dir.join(passed.len().to_string());
-        let mut cfg = Config::default();
-        cfg.work.output_id = Some("speaker".into());
-        cfg.game.output_id = Some("headset".into());
         let audio = Fake::new();
-        let mut rules = Rules::new(folder, cfg);
+        let mut rules = configured_rules(folder);
         case(&audio, &mut rules)?;
         passed.push(name);
         Ok(())
@@ -96,7 +121,7 @@ fn scenarios(dir: &Path) -> Res<Vec<&'static str>> {
     test(
         "game sets all roles, keeps mic and mutes speaker",
         |a, c| {
-            c.apply(a, true)?;
+            c.apply(a, &mut a.read()?, true)?;
             let s = a.read()?;
             expect(
                 s.outputs.iter().all(|id| id.as_deref() == Some("headset"))
@@ -108,8 +133,8 @@ fn scenarios(dir: &Path) -> Res<Vec<&'static str>> {
         },
     )?;
     test("work restores speakers", |a, c| {
-        c.apply(a, true)?;
-        c.apply(a, false)?;
+        c.apply(a, &mut a.read()?, true)?;
+        c.apply(a, &mut a.read()?, false)?;
         expect(
             a.read()?
                 .outputs
@@ -122,21 +147,21 @@ fn scenarios(dir: &Path) -> Res<Vec<&'static str>> {
     test("missing output", |a, c| {
         c.config.game.output_id = Some("gone".into());
         expect(
-            c.apply(a, true).is_err() && !a.mute("speaker")?,
+            c.apply(a, &mut a.read()?, true).is_err() && !a.mute("speaker")?,
             "missing output",
         )
     })?;
     test("missing microphone", |a, c| {
         c.config.game.input_id = Some("gone".into());
         expect(
-            c.apply(a, true).is_err() && !a.mute("speaker")?,
+            c.apply(a, &mut a.read()?, true).is_err() && !a.mute("speaker")?,
             "missing input",
         )
     })?;
     test("partial switch rollback", |a, c| {
         a.fail_role.set(Some(1));
         expect(
-            c.apply(a, true).is_err()
+            c.apply(a, &mut a.read()?, true).is_err()
                 && a.read()?
                     .outputs
                     .iter()
@@ -149,47 +174,48 @@ fn scenarios(dir: &Path) -> Res<Vec<&'static str>> {
     test("capture start and 900 ms release", |a, c| {
         let t = Instant::now();
         a.capture(true);
-        c.observe(a, &a.read()?, t)?;
+        c.observe(a, &mut a.read()?, t)?;
         expect(a.mute("speaker")?, "mute")?;
         a.capture(false);
-        c.observe(a, &a.read()?, t)?;
-        c.observe(a, &a.read()?, t + Duration::from_millis(899))?;
+        c.observe(a, &mut a.read()?, t)?;
+        c.observe(a, &mut a.read()?, t + Duration::from_millis(899))?;
         expect(c.quiet(), "early release")?;
-        c.observe(a, &a.read()?, t + Duration::from_millis(901))?;
+        c.observe(a, &mut a.read()?, t + Duration::from_millis(901))?;
         expect(!a.mute("speaker")? && !c.quiet(), "end")
     })?;
     test("preserve pre-existing mute", |a, c| {
         a.set_mute("speaker", true)?;
         a.capture(true);
-        c.observe(a, &a.read()?, Instant::now())?;
-        c.release(a)?;
+        c.observe(a, &mut a.read()?, Instant::now())?;
+        c.release(a, &mut a.read()?)?;
         expect(a.mute("speaker")?, "pre-muted")
     })?;
     test("recording in game", |a, c| {
-        c.apply(a, true)?;
+        c.apply(a, &mut a.read()?, true)?;
         a.capture(true);
-        c.observe(a, &a.read()?, Instant::now())?;
+        c.observe(a, &mut a.read()?, Instant::now())?;
         expect(!c.quiet() && !a.mute("headset")?, "game capture")
     })?;
     test("disable quiet", |a, c| {
         a.capture(true);
-        c.observe(a, &a.read()?, Instant::now())?;
+        c.observe(a, &mut a.read()?, Instant::now())?;
         c.config.auto_quiet = false;
-        c.observe(a, &a.read()?, Instant::now())?;
+        c.observe(a, &mut a.read()?, Instant::now())?;
         expect(!a.mute("speaker")?, "disable")
     })?;
     test("manual unmute override", |a, c| {
         a.capture(true);
-        c.observe(a, &a.read()?, Instant::now())?;
+        c.observe(a, &mut a.read()?, Instant::now())?;
         c.manual_mute(a, "speaker", false)?;
-        c.observe(a, &a.read()?, Instant::now())?;
+        c.observe(a, &mut a.read()?, Instant::now())?;
         expect(!a.mute("speaker")? && !c.quiet(), "override")
     })?;
     test("recover previous app's mute journal", |a, c| {
         a.capture(true);
-        c.observe(a, &a.read()?, Instant::now())?;
+        c.observe(a, &mut a.read()?, Instant::now())?;
         let mut r = Rules::new(c.dir.clone(), c.config.clone());
-        r.recover(a)?;
+        r.load_recovery()?;
+        r.restore_available(a, &mut a.read()?)?;
         expect(
             !a.mute("speaker")? && !r.dir.join("quiet-recovery.json").exists(),
             "recover",
@@ -197,21 +223,21 @@ fn scenarios(dir: &Path) -> Res<Vec<&'static str>> {
     })?;
     test("external unmute override", |a, c| {
         a.capture(true);
-        c.observe(a, &a.read()?, Instant::now())?;
+        c.observe(a, &mut a.read()?, Instant::now())?;
         a.set_mute("speaker", false)?;
-        c.observe(a, &a.read()?, Instant::now())?;
+        c.observe(a, &mut a.read()?, Instant::now())?;
         expect(!c.quiet() && !a.mute("speaker")?, "external")
     })?;
     test("external default switch releases mute", |a, c| {
         a.capture(true);
-        c.observe(a, &a.read()?, Instant::now())?;
+        c.observe(a, &mut a.read()?, Instant::now())?;
         a.set_default("headset", false, 1)?;
-        c.observe(a, &a.read()?, Instant::now())?;
+        c.observe(a, &mut a.read()?, Instant::now())?;
         expect(!a.mute("speaker")?, "default changed")
     })?;
     test("selected microphone and saved settings", |a, c| {
         c.config.game.input_id = Some("mic2".into());
-        c.apply(a, true)?;
+        c.apply(a, &mut a.read()?, true)?;
         expect(
             a.read()?
                 .inputs
@@ -223,7 +249,7 @@ fn scenarios(dir: &Path) -> Res<Vec<&'static str>> {
     })?;
     Ok(passed)
 }
-pub fn run() -> Res<serde_json::Value> {
+fn test_directory() -> Res<PathBuf> {
     let temp = std::env::temp_dir().join(format!(
         "soundscene-native-test-{}-{}",
         std::process::id(),
@@ -232,15 +258,14 @@ pub fn run() -> Res<serde_json::Value> {
             .as_nanos()
     ));
     fs::create_dir(&temp)?;
+    Ok(temp)
+}
+pub fn run() -> Res<serde_json::Value> {
+    let temp = test_directory()?;
     let result = scenarios(&temp);
     fs::remove_dir_all(&temp)?;
     let passed = result?;
     Ok(serde_json::json!({"Passed":passed.len(),"Tests":passed}))
 }
 #[cfg(test)]
-mod tests {
-    #[test]
-    fn sound_rules() {
-        super::run().unwrap();
-    }
-}
+mod tests;

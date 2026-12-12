@@ -6,6 +6,7 @@ use std::{
         atomic::{AtomicU8, Ordering},
     },
     thread,
+    time::{Duration, Instant},
 };
 use windows::{
     Win32::{
@@ -32,6 +33,7 @@ use windows::{
 pub const STATE: u8 = 1;
 pub const SESSIONS: u8 = 2;
 pub const DEVICES: u8 = 4;
+pub const POLL_INTERVAL: Duration = Duration::from_millis(400);
 #[derive(Clone)]
 pub struct Wake {
     dirty: Arc<AtomicU8>,
@@ -136,14 +138,65 @@ impl Drop for Registrations {
         }
     }
 }
+struct SessionSchedule {
+    interval: Duration,
+    next: Instant,
+}
+impl SessionSchedule {
+    fn new(created_notifications: bool, now: Instant) -> Self {
+        Self {
+            interval: if created_notifications {
+                Duration::from_secs(10)
+            } else {
+                POLL_INTERVAL
+            },
+            next: now,
+        }
+    }
+    fn due(&mut self, now: Instant, notified: bool) -> bool {
+        if !notified && now < self.next {
+            return false;
+        }
+        self.next = now + self.interval;
+        true
+    }
+}
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn only_inputs_missing_creation_notifications_scan_at_the_poll_interval() {
+        let start = Instant::now();
+        let mut healthy = SessionSchedule::new(true, start);
+        let mut fallback = SessionSchedule::new(false, start);
+        assert!(healthy.due(start, false) && fallback.due(start, false));
+        for ms in [100, 200, 399] {
+            let t = start + Duration::from_millis(ms);
+            assert!(!healthy.due(t, false) && !fallback.due(t, false));
+        }
+        for n in 1..25 {
+            let t = start + POLL_INTERVAL * n;
+            assert!(!healthy.due(t, false));
+            assert!(fallback.due(t, false));
+        }
+        let ten_seconds = start + Duration::from_secs(10);
+        assert!(healthy.due(ten_seconds, false) && fallback.due(ten_seconds, false));
+        assert!(healthy.due(ten_seconds + Duration::from_millis(5), true));
+    }
+}
+struct CaptureSessions {
+    manager: IAudioSessionManager2,
+    schedule: SessionSchedule,
+    controls: Vec<IAudioSessionControl>,
+    notifications: Registrations,
+}
 struct Endpoint {
     id: String,
     name: String,
     input: bool,
     volume: IAudioEndpointVolume,
-    manager: Option<IAudioSessionManager2>,
-    sessions: Vec<IAudioSessionControl>,
-    session_notifications: Registrations,
+    capture: Option<CaptureSessions>,
     _notifications: Registrations,
 }
 
@@ -223,18 +276,24 @@ impl Audio {
                     } else {
                         self.reliable = false;
                     }
-                    let manager = if input {
+                    let capture = if input {
                         let m: IAudioSessionManager2 = device.Activate(CLSCTX_ALL, None)?;
                         let source = m.clone();
                         let cb = self.callbacks.created.clone();
-                        if source.RegisterSessionNotification(&cb).is_ok() {
+                        let subscribed = source.RegisterSessionNotification(&cb).is_ok();
+                        if subscribed {
                             registrations.0.push(Box::new(move || {
                                 let _ = source.UnregisterSessionNotification(&cb);
                             }));
                         } else {
                             self.reliable = false;
                         }
-                        Some(m)
+                        Some(CaptureSessions {
+                            manager: m,
+                            schedule: SessionSchedule::new(subscribed, Instant::now()),
+                            controls: Vec::new(),
+                            notifications: Registrations::default(),
+                        })
                     } else {
                         None
                     };
@@ -243,33 +302,37 @@ impl Audio {
                         name,
                         input,
                         volume,
-                        manager,
-                        sessions: Vec::new(),
-                        session_notifications: Registrations::default(),
+                        capture,
                         _notifications: registrations,
                     });
                 }
             }
         }
         self.endpoints = endpoints;
-        self.refresh_sessions()
+        self.refresh_sessions(Instant::now(), true)
     }
-    pub fn refresh_sessions(&mut self) -> Res<()> {
-        for endpoint in &mut self.endpoints {
-            let Some(manager) = &endpoint.manager else {
+    pub fn next_session_scan(&self) -> Option<Instant> {
+        self.endpoints
+            .iter()
+            .filter_map(|d| d.capture.as_ref().map(|c| c.schedule.next))
+            .min()
+    }
+    pub fn refresh_sessions(&mut self, now: Instant, notified: bool) -> Res<()> {
+        for capture in self.endpoints.iter_mut().filter_map(|d| d.capture.as_mut()) {
+            if !capture.schedule.due(now, notified) {
                 continue;
-            };
+            }
             // Release previous registrations before re-registering the same client on existing sessions.
-            endpoint.session_notifications = Registrations::default();
+            capture.notifications = Registrations::default();
             let mut sessions = Vec::new();
             unsafe {
-                let list = manager.GetSessionEnumerator()?;
+                let list = capture.manager.GetSessionEnumerator()?;
                 for i in 0..list.GetCount()? {
                     let session = list.GetSession(i)?;
                     let source = session.clone();
                     let cb = self.callbacks.session.clone();
                     if source.RegisterAudioSessionNotification(&cb).is_ok() {
-                        endpoint.session_notifications.0.push(Box::new(move || {
+                        capture.notifications.0.push(Box::new(move || {
                             let _ = source.UnregisterAudioSessionNotification(&cb);
                         }));
                     } else {
@@ -278,7 +341,7 @@ impl Audio {
                     sessions.push(session);
                 }
             }
-            endpoint.sessions = sessions;
+            capture.controls = sessions;
         }
         Ok(())
     }
@@ -334,7 +397,8 @@ impl Backend for Audio {
                     muted: d.volume.GetMute()?.as_bool(),
                     volume: d.volume.GetMasterVolumeLevelScalar()?,
                 });
-                for s in &d.sessions {
+                let Some(capture) = &d.capture else { continue };
+                for s in &capture.controls {
                     if s.GetState()? == AudioSessionStateActive {
                         let pid = s.cast::<IAudioSessionControl2>()?.GetProcessId()?;
                         if !state.recording.contains(&pid) {

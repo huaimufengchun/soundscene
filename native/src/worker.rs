@@ -1,9 +1,10 @@
 use crate::{
-    audio::{Audio, DEVICES, SESSIONS, Wake},
+    audio::{Audio, DEVICES, POLL_INTERVAL, SESSIONS, Wake},
+    desktop::StartupEntry,
     model::{Backend, Config, Res, Rules, Snapshot},
 };
 use std::{
-    path::PathBuf,
+    path::{Path, PathBuf},
     sync::{Arc, Mutex, mpsc},
     thread,
     time::{Duration, Instant},
@@ -20,7 +21,49 @@ pub struct View {
     pub quiet: bool,
     pub ready: bool,
     pub error: String,
-    pub saved: Option<(u64, bool)>,
+    pub saved: Option<(u64, Result<(), String>)>,
+}
+pub struct DeviceChoices {
+    pub work_output: Option<String>,
+    pub work_input: Option<String>,
+    pub game_output: Option<String>,
+    pub game_input: Option<String>,
+}
+pub struct SettingsChange {
+    pub devices: Option<DeviceChoices>,
+    pub native_speaker: Option<bool>,
+    pub startup: Option<bool>,
+}
+impl SettingsChange {
+    pub fn save(self, config: &mut Config, dir: &Path, startup: &StartupEntry) -> Res<()> {
+        if self.devices.is_none() && self.native_speaker.is_none() {
+            startup.apply(self.startup)?;
+            return Ok(());
+        }
+        let mut next = config.clone();
+        if let Some(devices) = self.devices {
+            if devices.work_output.is_none()
+                || devices.game_output.is_none()
+                || devices.work_output == devices.game_output
+            {
+                return Err("请选择两个不同的输出设备。".into());
+            }
+            next.work.output_id = devices.work_output;
+            next.work.input_id = devices.work_input;
+            next.game.output_id = devices.game_output;
+            next.game.input_id = devices.game_input;
+        }
+        if let Some(on) = self.native_speaker {
+            next.native_speaker = on;
+        }
+        let previous = startup.apply(self.startup)?;
+        if let Err(e) = next.save(dir) {
+            startup.apply(previous)?;
+            return Err(e);
+        }
+        *config = next;
+        Ok(())
+    }
 }
 pub enum Command {
     Refresh,
@@ -28,7 +71,7 @@ pub enum Command {
     Mute(String),
     Volume(String, u8),
     Quiet(bool),
-    Save(u64, Box<Config>, Option<bool>),
+    Save(u64, SettingsChange),
     Quit,
 }
 pub struct Worker {
@@ -90,17 +133,16 @@ fn run(
 ) {
     let wake = Wake::new();
     let mut audio: Option<Audio> = None;
-    let mut recovered = preview;
+    let mut recovery_loaded = preview;
     let mut rescan = Instant::now();
-    let mut refresh_sessions = Instant::now();
     let mut action_error = String::new();
     let mut saved = None;
     loop {
-        let mut commands: Vec<_> = rx.try_iter().collect();
+        let commands: Vec<_> = rx.try_iter().collect();
         if commands.iter().any(|c| matches!(c, Command::Quit)) {
             if !preview
                 && let Some(a) = &audio
-                && let Err(e) = rules.release(a)
+                && let Err(e) = rules.finish(a)
             {
                 crate::log(&format!("退出时恢复：{e}"));
             }
@@ -109,103 +151,95 @@ fn run(
         }
         let now = Instant::now();
         let flags = wake.take();
-        let result = (|| -> Res<Snapshot> {
+        let mut result = (|| -> Res<Snapshot> {
             if audio.is_none() {
                 audio = Some(Audio::new(wake.clone())?);
                 rescan = now + Duration::from_secs(60);
-                refresh_sessions = now + Duration::from_secs(10);
             }
             let a = audio.as_mut().unwrap();
             if flags & DEVICES != 0 || now >= rescan {
                 a.rebuild()?;
                 rescan = now + Duration::from_secs(60);
-                refresh_sessions = now + Duration::from_secs(10);
-            } else if flags & SESSIONS != 0 || now >= refresh_sessions {
-                a.refresh_sessions()?;
-                refresh_sessions = now + Duration::from_secs(10);
+            } else {
+                a.refresh_sessions(now, flags & SESSIONS != 0)?;
             }
-            if !recovered {
-                rules.recover(a)?;
-                recovered = true;
+            if !recovery_loaded {
+                rules.load_recovery()?;
+                recovery_loaded = true;
             }
-            let mut state = a.read()?;
-            if !preview {
-                if rules.config.work.output_id.is_none() || rules.config.game.output_id.is_none() {
-                    let mut cfg = rules.config.clone();
-                    let mut changed = false;
-                    for (profile, brand) in [(&mut cfg.work, "EDIFIER"), (&mut cfg.game, "HYPERX")]
+            let state = a.read()?;
+            if !preview
+                && (rules.config.work.output_id.is_none() || rules.config.game.output_id.is_none())
+            {
+                let mut cfg = rules.config.clone();
+                let mut changed = false;
+                for (profile, brand) in [(&mut cfg.work, "EDIFIER"), (&mut cfg.game, "HYPERX")] {
+                    if profile.output_id.is_none()
+                        && let Some(d) = state
+                            .devices
+                            .iter()
+                            .find(|d| !d.input && d.name.to_uppercase().contains(brand))
                     {
-                        if profile.output_id.is_none()
-                            && let Some(d) = state
-                                .devices
-                                .iter()
-                                .find(|d| !d.input && d.name.to_uppercase().contains(brand))
-                        {
-                            profile.output_id = Some(d.id.clone());
-                            changed = true;
-                        }
-                    }
-                    if changed {
-                        cfg.save(&rules.dir)?;
-                        rules.config = cfg;
+                        profile.output_id = Some(d.id.clone());
+                        changed = true;
                     }
                 }
-                for command in commands.drain(..) {
-                    if matches!(command, Command::Refresh) {
-                        continue;
-                    }
-                    let save_id = if let Command::Save(id, _, _) = &command {
-                        Some(*id)
-                    } else {
-                        None
-                    };
-                    let op = (|| -> Res<()> {
-                        match command {
-                            Command::Scene(game) => rules.apply(a, game)?,
-                            Command::Mute(id) => rules.manual_mute(a, &id, !a.mute(&id)?)?,
-                            Command::Volume(id, v) => a.set_volume(&id, f32::from(v) / 100.0)?,
-                            Command::Quiet(value) => {
-                                if !value {
-                                    rules.release(a)?;
-                                }
-                                let mut cfg = rules.config.clone();
-                                cfg.auto_quiet = value;
-                                cfg.save(&rules.dir)?;
-                                rules.config = cfg;
-                            }
-                            Command::Save(_, cfg, login) => {
-                                if cfg.work.output_id.is_none()
-                                    || cfg.game.output_id.is_none()
-                                    || cfg.work.output_id == cfg.game.output_id
-                                {
-                                    return Err("请选择两个不同的输出设备。".into());
-                                }
-                                rules.release(a)?;
-                                let was = crate::desktop::STARTUP.apply(login)?;
-                                if let Err(e) = cfg.save(&rules.dir) {
-                                    crate::desktop::STARTUP.apply(was)?;
-                                    return Err(e);
-                                }
-                                rules.config = *cfg;
-                            }
-                            Command::Refresh | Command::Quit => (),
-                        }
-                        Ok(())
-                    })();
-                    if let Some(id) = save_id {
-                        saved = Some((id, op.is_ok()));
-                    }
-                    action_error = op.err().map(|e| e.to_string()).unwrap_or_default();
-                    state = a.read()?;
-                }
-                let was = rules.quiet();
-                rules.observe(a, &state, now)?;
-                if was != rules.quiet() {
-                    state = a.read()?;
+                if changed {
+                    cfg.save(&rules.dir)?;
+                    rules.config = cfg;
                 }
             }
             Ok(state)
         })();
+        let mut quiet_error = None;
+        if !preview {
+            if let (Some(a), Ok(state)) = (&audio, &mut result)
+                && let Err(e) = rules.restore_available(a, state)
+            {
+                quiet_error = Some(e.to_string());
+            }
+            for command in commands {
+                if let Command::Save(id, change) = command {
+                    let outcome = change
+                        .save(&mut rules.config, &rules.dir, &crate::desktop::STARTUP)
+                        .map_err(|e| e.to_string());
+                    action_error = outcome.as_ref().err().cloned().unwrap_or_default();
+                    saved = Some((id, outcome));
+                    continue;
+                }
+                let (Some(a), Ok(state)) = (&audio, &mut result) else {
+                    continue;
+                };
+                if matches!(command, Command::Refresh) {
+                    continue;
+                }
+                let op = (|| -> Res<()> {
+                    match command {
+                        Command::Scene(game) => rules.apply(a, state, game)?,
+                        Command::Mute(id) => rules.manual_mute(a, &id, !a.mute(&id)?)?,
+                        Command::Volume(id, v) => a.set_volume(&id, f32::from(v) / 100.0)?,
+                        Command::Quiet(value) => {
+                            let mut cfg = rules.config.clone();
+                            cfg.auto_quiet = value;
+                            cfg.save(&rules.dir)?;
+                            rules.config = cfg;
+                            if !value {
+                                rules.release(a, state)?;
+                            }
+                        }
+                        Command::Refresh | Command::Save(..) | Command::Quit => unreachable!(),
+                    }
+                    Ok(())
+                })();
+                action_error = op.err().map(|e| e.to_string()).unwrap_or_default();
+                result = a.read();
+            }
+            if let (Some(a), Ok(state)) = (&audio, &mut result)
+                && let Err(e) = rules.observe(a, state, now)
+            {
+                quiet_error = Some(e.to_string());
+            }
+        }
         let failed = result.is_err();
         {
             let mut view = shared.lock().unwrap();
@@ -213,34 +247,33 @@ fn run(
                 Ok(state) => {
                     view.state = state;
                     view.ready = true;
-                    view.error = action_error.clone();
+                    view.error = quiet_error.as_ref().unwrap_or(&action_error).clone();
                 }
                 Err(e) => {
                     view.ready = false;
                     view.error = format!("音频暂时不可用：{e}");
-                    for c in &commands {
-                        if let Command::Save(id, _, _) = c {
-                            saved = Some((*id, false));
-                        }
-                    }
                 }
             }
             view.config = rules.config.clone();
             view.quiet = rules.quiet();
-            view.saved = saved;
+            view.saved.clone_from(&saved);
         }
         post(hwnd, UPDATED);
         let sleep = if failed {
             rescan = Instant::now();
             Duration::from_secs(2)
         } else {
-            let mut until = refresh_sessions.min(rescan);
+            let a = audio.as_ref().unwrap();
+            let mut until = a.next_session_scan().unwrap_or(rescan).min(rescan);
             if let Some(deadline) = rules.deadline() {
                 until = until.min(deadline);
             }
             let mut interval = until.saturating_duration_since(Instant::now());
-            if !audio.as_ref().unwrap().reliable {
-                interval = interval.min(Duration::from_millis(400));
+            if !a.reliable {
+                interval = interval.min(POLL_INTERVAL);
+            }
+            if quiet_error.is_some() {
+                interval = interval.min(Duration::from_secs(2));
             }
             interval
         };
